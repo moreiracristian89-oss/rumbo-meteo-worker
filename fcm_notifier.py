@@ -277,6 +277,7 @@ def dispatch_fcm_alerts(
 ) -> dict[str, Any]:
     """Lee suscripciones activas en Firestore, evalúa SMN + reportes + GOES-19 y despacha FCM solo-datos."""
     from firebase_admin import messaging
+    from google.cloud.firestore_v1.base_query import FieldFilter
 
     try:
         smn_zones = fetch_active_smn_hail_zones(session, now_ms)
@@ -284,8 +285,11 @@ def dispatch_fcm_alerts(
         smn_zones = []
 
     reports: list[dict[str, Any]] = []
-    for snap in db.collection("reports").where("hidden", "==", False).where("expiresAt", ">", now_ms).stream():
+    # Consulta por índice simple (expiresAt > now_ms) y filtrado de hidden en memoria (sin índice compuesto extra)
+    for snap in db.collection("reports").where(filter=FieldFilter("expiresAt", ">", now_ms)).stream():
         d = snap.to_dict() or {}
+        if d.get("hidden") is True:
+            continue
         d["id"] = snap.id
         reports.append(d)
 
