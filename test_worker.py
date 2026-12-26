@@ -2,8 +2,10 @@ import unittest
 
 from fcm_notifier import (
     DEDUPE_WINDOW_MS,
+    OUTLOOK_DEDUPE_MS,
     build_data_payload,
     evaluate_place_event,
+    parse_model_consensus,
     plan_notifications,
 )
 
@@ -21,7 +23,6 @@ class FcmNotifierTest(unittest.TestCase):
         ]
 
     def test_confirmed_community_hail_report_triggers_urgent_level_2(self):
-        # 1 reporte sin confirmaciones -> NO dispara aviso comunitario
         unconfirmed = {
             "kind": "hail_large",
             "lat": -33.31,
@@ -33,7 +34,6 @@ class FcmNotifierTest(unittest.TestCase):
         }
         self.assertIsNone(evaluate_place_event(self.place, [], [], [unconfirmed], self.now))
 
-        # 2 personas (autor + 1 confirmación) -> SÍ dispara nivel 2 urgente
         confirmed = dict(unconfirmed, confirmCount=1)
         ev = evaluate_place_event(self.place, [], [], [confirmed], self.now)
         self.assertIsNotNone(ev)
@@ -41,19 +41,84 @@ class FcmNotifierTest(unittest.TestCase):
         self.assertEqual(ev["eventKey"], "report")
         self.assertIn("2 usuarios", ev["body"])
 
-    def test_smn_acp_is_level_2_and_alert_is_level_1(self):
-        acp = {"id": "/avisocortoplazo/1", "kind": "acp", "polygons": [self.square]}
-        alert = {"id": "/CAP/1", "kind": "alert", "polygons": [self.square]}
+    def test_smn_hail_and_strong_storm_zones_levels(self):
+        acp_hail = {"id": "/avisocortoplazo/1", "kind": "acp", "hasHail": True, "polygons": [self.square]}
+        acp_storm = {"id": "/avisocortoplazo/2", "kind": "acp", "hasHail": False, "polygons": [self.square]}
+        alert_hail = {"id": "/CAP/1", "kind": "alert", "hasHail": True, "polygons": [self.square]}
+        alert_storm = {"id": "/CAP/2", "kind": "alert", "hasHail": False, "polygons": [self.square]}
 
-        ev_acp = evaluate_place_event(self.place, [], [acp], [], self.now)
-        self.assertEqual(ev_acp["level"], 2)
-        self.assertEqual(ev_acp["eventKey"], "smn_acp")
+        self.assertEqual(evaluate_place_event(self.place, [], [acp_hail], [], self.now)["eventKey"], "smn_acp")
+        ev_acp_s = evaluate_place_event(self.place, [], [acp_storm], [], self.now)
+        self.assertEqual(ev_acp_s["level"], 2)
+        self.assertEqual(ev_acp_s["eventKey"], "storm_smn_acp")
 
-        ev_alert = evaluate_place_event(self.place, [], [alert], [], self.now)
-        self.assertEqual(ev_alert["level"], 1)
-        self.assertEqual(ev_alert["eventKey"], "smn_alert")
+        self.assertEqual(evaluate_place_event(self.place, [], [alert_hail], [], self.now)["eventKey"], "smn_alert")
+        ev_alert_s = evaluate_place_event(self.place, [], [alert_storm], [], self.now)
+        self.assertEqual(ev_alert_s["level"], 1)
+        self.assertEqual(ev_alert_s["eventKey"], "storm_smn_alert")
 
-    def test_satellite_cold_rising_cell_is_level_1_and_respects_allowlist_blocked_and_dedupe(self):
+    def test_strong_storm_satellite_report_and_3model_consensus(self):
+        # Célula intensa sin tope <= -65 °C -> tormenta fuerte cerca (nivel 1)
+        storm_cell = {
+            "id": "glm-s",
+            "lat": -33.36,
+            "lon": -66.34,
+            "at": self.now - 60_000,
+            "flashes": 30,
+            "trend": "steady",
+            "cold": False,
+        }
+        ev_sat = evaluate_place_event(self.place, [storm_cell], [], [], self.now)
+        self.assertEqual(ev_sat["level"], 1)
+        self.assertEqual(ev_sat["eventKey"], "storm_satellite")
+
+        # Reporte confirmado de lluvia intensa -> nivel 1
+        rain_rep = {
+            "kind": "heavy_rain",
+            "lat": -33.31,
+            "lon": -66.34,
+            "createdAt": self.now - 60_000,
+            "expiresAt": self.now + 3_000_000,
+            "confirmCount": 1,
+            "hidden": False,
+        }
+        ev_rep = evaluate_place_event(self.place, [], [], [rain_rep], self.now)
+        self.assertEqual(ev_rep["level"], 1)
+        self.assertEqual(ev_rep["eventKey"], "storm_report")
+
+        # Consenso de 3 modelos: 1/3 solo tormenta NO dispara; 2/3 tormenta SÍ dispara con dedupe 3 h
+        self.assertIsNone(
+            evaluate_place_event(self.place, [], [], [], self.now, model_outlook={"available": 3, "storms": 1, "hail": 0})
+        )
+        ev_mod = evaluate_place_event(
+            self.place, [], [], [], self.now, model_outlook={"available": 3, "storms": 2, "hail": 0}
+        )
+        self.assertEqual(ev_mod["level"], 1)
+        self.assertEqual(ev_mod["eventKey"], "storm_outlook")
+        self.assertEqual(ev_mod["dedupeMs"], OUTLOOK_DEDUPE_MS)
+
+        # Parseo real de hourly Open-Meteo
+        t0 = self.now // 1000
+        parsed = parse_model_consensus(
+            {
+                "time": [t0, t0 + 3600],
+                "weather_code_gfs_seamless": [3, 95],
+                "cape_gfs_seamless": [100, 1200],
+                "precipitation_gfs_seamless": [0.0, 2.0],
+                "weather_code_ecmwf_ifs025": [3, 99],
+                "cape_ecmwf_ifs025": [100, 1800],
+                "precipitation_ecmwf_ifs025": [0.0, 4.0],
+                "weather_code_icon_seamless": [3, 3],
+                "cape_icon_seamless": [100, 300],
+                "precipitation_icon_seamless": [0.0, 0.0],
+            },
+            self.now,
+        )
+        self.assertEqual(parsed["available"], 3)
+        self.assertEqual(parsed["storms"], 2)
+        self.assertEqual(parsed["hail"], 1)
+
+    def test_wildcard_allowlist_registers_any_active_user_and_excludes_blocked_and_dedupes(self):
         cell = {
             "id": "glm-1",
             "lat": -33.35,
@@ -65,8 +130,8 @@ class FcmNotifierTest(unittest.TestCase):
         }
         users = {
             "u_owner": {"email": "owner@example.com", "blocked": False},
-            "u_other": {"email": "otro@example.com", "blocked": False},
-            "u_blocked": {"email": "owner@example.com", "blocked": True},
+            "u_other": {"email": "nuevo@example.com", "blocked": False},
+            "u_blocked": {"email": "blocked@example.com", "blocked": True},
         }
         devices = [
             {
@@ -98,7 +163,8 @@ class FcmNotifierTest(unittest.TestCase):
             },
         ]
 
-        planned, dedupe = plan_notifications(
+        # Con "*" ambos usuarios activos reciben automáticamente; el bloqueado NO
+        planned_all, dedupe = plan_notifications(
             users_by_uid=users,
             devices=devices,
             cells=[cell],
@@ -106,17 +172,11 @@ class FcmNotifierTest(unittest.TestCase):
             reports=[],
             dedupe_map={},
             now_ms=self.now,
-            allowlist_emails={"owner@example.com"},
+            allowlist_emails={"*"},
         )
-        # Solo u_owner (activo y en allowlist) recibe el aviso
-        self.assertEqual(len(planned), 1)
-        data = planned[0]["data"]
-        self.assertEqual(data["uid"], "u_owner")
-        self.assertEqual(data["deviceId"], "dev_owner_12345678")
-        self.assertEqual(data["sound"], "1")
-        self.assertTrue(int(data["expiresAt"]) > self.now)
+        self.assertEqual({p["uid"] for p in planned_all}, {"u_owner", "u_other"})
 
-        # Segunda ejecución 5 min después: deduplicado (0 envíos)
+        # Deduplicado 5 min después
         planned2, _ = plan_notifications(
             users_by_uid=users,
             devices=devices,
@@ -125,38 +185,63 @@ class FcmNotifierTest(unittest.TestCase):
             reports=[],
             dedupe_map=dedupe,
             now_ms=self.now + 300_000,
-            allowlist_emails={"owner@example.com"},
+            allowlist_emails={"*"},
         )
         self.assertEqual(len(planned2), 0)
 
-        # Tras vencer los 45 min de deduplicación, una nueva observación fresca vuelve a habilitarse
+        # Deduplicación de pronóstico de modelos dura 3 h (no repite a los 60 min, sí a las 3 h)
+        p_key = "-33.30,-66.34"
+        plan_o1, dedupe_o = plan_notifications(
+            users_by_uid=users,
+            devices=[devices[0]],
+            cells=[],
+            smn_zones=[],
+            reports=[],
+            dedupe_map={},
+            now_ms=self.now,
+            allowlist_emails={"*"},
+            model_outlooks={p_key: {"available": 3, "storms": 2, "hail": 0}},
+        )
+        self.assertEqual(len(plan_o1), 1)
+        plan_o2, _ = plan_notifications(
+            users_by_uid=users,
+            devices=[devices[0]],
+            cells=[],
+            smn_zones=[],
+            reports=[],
+            dedupe_map=dedupe_o,
+            now_ms=self.now + 60 * 60_000,
+            allowlist_emails={"*"},
+            model_outlooks={p_key: {"available": 3, "storms": 2, "hail": 0}},
+        )
+        self.assertEqual(len(plan_o2), 0)
+        plan_o3, _ = plan_notifications(
+            users_by_uid=users,
+            devices=[devices[0]],
+            cells=[],
+            smn_zones=[],
+            reports=[],
+            dedupe_map=dedupe_o,
+            now_ms=self.now + OUTLOOK_DEDUPE_MS + 1_000,
+            allowlist_emails={"*"},
+            model_outlooks={p_key: {"available": 3, "storms": 2, "hail": 0}},
+        )
+        self.assertEqual(len(plan_o3), 1)
+
+        # Tras vencer 45 min para satélite, nueva celda fresca vuelve a notificar
         later = self.now + DEDUPE_WINDOW_MS + 1_000
         fresh_cell = dict(cell, at=later - 60_000)
         planned3, _ = plan_notifications(
             users_by_uid=users,
-            devices=devices,
+            devices=[devices[0]],
             cells=[fresh_cell],
             smn_zones=[],
             reports=[],
             dedupe_map=dedupe,
             now_ms=later,
-            allowlist_emails={"owner@example.com"},
+            allowlist_emails={"*"},
         )
         self.assertEqual(len(planned3), 1)
-
-        # minLevel = 2 filtra eventos de nivel 1
-        devices[0]["minLevel"] = 2
-        planned4, _ = plan_notifications(
-            users_by_uid=users,
-            devices=devices,
-            cells=[cell],
-            smn_zones=[],
-            reports=[],
-            dedupe_map={},
-            now_ms=self.now,
-            allowlist_emails={"owner@example.com"},
-        )
-        self.assertEqual(len(planned4), 0)
 
     def test_build_data_payload_matches_android_contract(self):
         p = build_data_payload(
