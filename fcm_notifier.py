@@ -86,6 +86,7 @@ def fetch_active_smn_storm_zones(session: requests.Session, now_ms: int) -> list
     if not 1 <= pages <= 100 or (pages > 1 and not re.fullmatch(r"[a-f0-9]{32}", revision)):
         raise IncompleteSmnSnapshot()
     docs = []
+    retried_partial = False
     for page in range(pages):
         try:
             batch = first
@@ -95,6 +96,16 @@ def fetch_active_smn_storm_zones(session: requests.Session, now_ms: int) -> list
                     headers=headers,
                     timeout=15,
                 )
+                rp.raise_for_status()
+                batch = rp.json()
+            # El proxy del SMN recupera boletines faltantes en la consulta siguiente.
+            # Un solo reintento por ciclo, siempre bajo la misma revisión.
+            if (batch.get("partial") is True and not retried_partial
+                    and batch.get("page") == page and batch.get("revision") == revision
+                    and re.fullmatch(r"[a-f0-9]{32}", revision)):
+                retried_partial = True
+                rp = session.get(f"{SMN_API_URL}?page={page}&revision={revision}",
+                                 headers=headers, timeout=8)
                 rp.raise_for_status()
                 batch = rp.json()
             if (

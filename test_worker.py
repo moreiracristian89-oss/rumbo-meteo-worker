@@ -419,6 +419,19 @@ class FcmDispatchTest(unittest.TestCase):
         self.assertEqual(self.dispatch(4)["sent"], 1)
         self.assertIn("inmediato", self.send.call_args.args[0].data["title"])
 
+    def test_partial_smn_recovers_once_without_changing_revision(self):
+        self.session.get.return_value.json.side_effect = [{**self.page, "partial": True}, self.page]
+        self.assertEqual(self.dispatch()["smnStatus"], "ok")
+        self.assertEqual(self.session.get.call_count, 2)
+        self.assertIn("page=0&revision=" + self.page["revision"], self.session.get.call_args.args[0])
+
+    def test_partial_smn_does_not_mix_revisions_on_retry(self):
+        self.session.get.return_value.json.side_effect = [
+            {**self.page, "partial": True}, {**self.page, "revision": "b" * 32},
+        ]
+        self.assertEqual(self.dispatch()["smnStatus"], "partial")
+        self.send.assert_not_called()
+
     def test_partial_or_unavailable_smn_is_not_reported_as_normal(self):
         self.page["partial"] = True
         stats = self.dispatch()
