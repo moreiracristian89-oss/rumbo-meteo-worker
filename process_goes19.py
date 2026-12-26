@@ -17,6 +17,7 @@ import argparse
 import io
 import json
 import math
+import multiprocessing
 import os
 import re
 import sys
@@ -100,10 +101,10 @@ def list_recent_keys(
     for hour_dt in sorted(hours):
         for key in list_s3_keys(session, product, hour_dt):
             ts = parse_goes_start_ms(key)
-            if ts is not None and ts >= cutoff_ms:
+            if ts is not None and cutoff_ms <= ts <= int(now_utc.timestamp() * 1000):
                 matched.append((ts, key))
-    matched.sort(key=lambda item: item[0])
-    return matched
+    # Una retransmisión no es otra observación.
+    return sorted(dict(sorted(matched)).items())
 
 
 def fetch_nc_bytes(session: requests.Session, key: str, timeout: int = 25) -> bytes:
@@ -112,16 +113,11 @@ def fetch_nc_bytes(session: requests.Session, key: str, timeout: int = 25) -> by
 
 def read_glm_flashes(raw: bytes, file_ts_ms: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     with h5py.File(io.BytesIO(raw), "r") as ds:
-        if "flash_lat" not in ds or "flash_lon" not in ds:
-            empty = np.empty(0, dtype=np.float64)
-            return empty, empty, np.empty(0, dtype=np.int64)
+        if not all(k in ds for k in ("flash_lat", "flash_lon", "flash_quality_flag")):
+            raise ValueError("GLM incompleto")
         lat = np.asarray(ds["flash_lat"][:], dtype=np.float64)
         lon = np.asarray(ds["flash_lon"][:], dtype=np.float64)
-        if "flash_quality_flag" in ds:
-            qf = np.asarray(ds["flash_quality_flag"][:])
-            valid = qf == 0
-        else:
-            valid = np.ones(lat.shape, dtype=bool)
+        valid = np.asarray(ds["flash_quality_flag"][:]) == 0
         in_ar = (
             valid
             & np.isfinite(lat)
@@ -279,17 +275,19 @@ def build_weather_feed(
     window_minutes: int = 30,
     max_glm_files: int = 90,
     force_abi: bool = False,
+    checkpoint=None,
 ) -> dict[str, Any]:
     now_utc = datetime.now(timezone.utc)
     now_ms = int(now_utc.timestamp() * 1000)
     session = requests.Session()
-    session.headers["User-Agent"] = "RumboClima-GOES19-Worker/2.0 (+https://rumbo-clima-ar.web.app)"
+    session.headers["User-Agent"] = "RumboClima-GOES19-Worker/2.0.1 (+https://rumbo-clima-ar.web.app)"
 
     glm_keys = list_recent_keys(session, "GLM-L2-LCFA", now_utc, minutes=window_minutes)
     if len(glm_keys) > max_glm_files:
         glm_keys = glm_keys[-max_glm_files:]
 
     partial = False
+    observed: set[int] = set()
     lat_parts: list[np.ndarray] = []
     lon_parts: list[np.ndarray] = []
     ts_parts: list[np.ndarray] = []
@@ -302,6 +300,7 @@ def build_weather_feed(
                 try:
                     raw = fut.result()
                     la, lo, ti = read_glm_flashes(raw, ts)
+                    observed.add(ts)
                     if len(la):
                         lat_parts.append(la)
                         lon_parts.append(lo)
@@ -318,25 +317,125 @@ def build_weather_feed(
         all_lon = np.empty(0, dtype=np.float64)
         all_ts = np.empty(0, dtype=np.int64)
 
-    latest_ts = max((ts for ts, _ in glm_keys), default=now_ms)
+    latest_ts = max(observed, default=0)
+    # GLM genera un archivo cada 20 s. Toleramos la latencia de publicación,
+    # pero no interpolamos trayectorias si faltan muestras dentro de la serie.
+    gaps = (not observed or len(observed) < 3 * window_minutes - 9
+            or now_ms - latest_ts > 180_000
+            or latest_ts - min(observed) > (len(observed) - 1) * 20_000 + 1000)
+    partial = partial or gaps
+    reliable_motion = not partial and window_minutes >= 30
     w0_start = latest_ts - 10 * 60_000
     w1_start = latest_ts - 20 * 60_000
     w2_start = latest_ts - 30 * 60_000
 
-    m0 = all_ts >= w0_start
-    m1 = (all_ts >= w1_start) & (all_ts < w0_start)
-    m2 = (all_ts >= w2_start) & (all_ts < w1_start)
+    m0 = (all_ts > w0_start) & (all_ts <= latest_ts)
+    m1 = (all_ts > w1_start) & (all_ts <= w0_start)
+    m2 = (all_ts > w2_start) & (all_ts <= w1_start)
 
     c0 = cluster_flashes(all_lat[m0], all_lon[m0], all_ts[m0])
     c1 = cluster_flashes(all_lat[m1], all_lon[m1], all_ts[m1])
     c2 = cluster_flashes(all_lat[m2], all_lon[m2], all_ts[m2])
 
+    abi_meta: dict[str, Any] = {"achtfKey": None, "achafKey": None, "achafPrevKey": None, "errors": []}
+    cells: list[dict[str, Any]] = []
+    for idx, cur in enumerate(c0):
+        # Emparejar célula con ventana t-10..-20 (máx. 28 km por 10 min => ~168 km/h tope bruto)
+        prev1 = min(
+            (p for p in c1 if dist_bearing_km(p["lat"], p["lon"], cur["lat"], cur["lon"])[0] <= 28.0),
+            key=lambda p: dist_bearing_km(p["lat"], p["lon"], cur["lat"], cur["lon"])[0],
+            default=None,
+        )
+        prev2 = None
+        if prev1 is not None:
+            prev2 = min(
+                (p for p in c2 if dist_bearing_km(p["lat"], p["lon"], prev1["lat"], prev1["lon"])[0] <= 28.0),
+                key=lambda p: dist_bearing_km(p["lat"], p["lon"], prev1["lat"], prev1["lon"])[0],
+                default=None,
+            )
+
+        heading: float | None = None
+        speed: float | None = None
+        quality = "low"
+        trend = "steady" if reliable_motion else "unknown"
+
+        if reliable_motion and prev1 is not None:
+            ratio = cur["flashes"] / max(1, prev1["flashes"])
+            if cur["flashes"] >= prev1["flashes"] + 3 and ratio >= 1.25:
+                trend = "rising"
+            elif prev1["flashes"] >= cur["flashes"] + 3 and ratio <= 0.75:
+                trend = "falling"
+
+            dt1_hr = (cur["at"] - prev1["at"]) / 3_600_000.0
+            if dt1_hr >= 0.08:
+                d1, b1 = dist_bearing_km(prev1["lat"], prev1["lon"], cur["lat"], cur["lon"])
+                v1 = d1 / dt1_hr
+                if 3.0 <= v1 <= 140.0:
+                    heading = round(b1, 1)
+                    speed = round(v1, 1)
+                    quality = "medium"
+                    if prev2 is not None:
+                        dt2_hr = (prev1["at"] - prev2["at"]) / 3_600_000.0
+                        if dt2_hr >= 0.08:
+                            d2, b2 = dist_bearing_km(prev2["lat"], prev2["lon"], prev1["lat"], prev1["lon"])
+                            v2 = d2 / dt2_hr
+                            # Solo alta calidad si la trayectoria de 30 min es consistente (sin saltos)
+                            if 3.0 <= v2 <= 140.0 and angle_diff_deg(b1, b2) <= 45.0 and abs(v1 - v2) <= 35.0 and cur["flashes"] >= 4:
+                                dt_tot_hr = (cur["at"] - prev2["at"]) / 3_600_000.0
+                                dtot, btot = dist_bearing_km(prev2["lat"], prev2["lon"], cur["lat"], cur["lon"])
+                                vtot = dtot / dt_tot_hr
+                                if 3.0 <= vtot <= 140.0:
+                                    heading = round(btot, 1)
+                                    speed = round(vtot, 1)
+                                    quality = "high"
+
+        cells.append(
+            {
+                "id": f"glm-{latest_ts // 60000}-{idx}",
+                "lat": round(cur["lat"], 3),
+                "lon": round(cur["lon"], 3),
+                "at": cur["at"],
+                "flashes": cur["flashes"],
+                "trend": trend,
+                "cold": False,
+                "heading": heading,
+                "speed": speed,
+                "radius": cur["radius"],
+                "quality": quality,
+                "heightKm": None,
+                "growthKm": None,
+            }
+        )
+
+    result = {
+        "feed": {
+            "updatedAt": latest_ts,
+            "pushActive": False,
+            "glmAvailable": bool(observed),
+            "partial": partial,
+            "cells": cells,
+        },
+        "diagnostics": {
+            "checkedAtUtc": now_utc.isoformat(),
+            "glmFilesRead": len(observed),
+            "glmFilesListed": len(glm_keys),
+            "argentinaFlashes30m": int(len(all_lat)),
+            "argentinaFlashes10m": int(np.sum(m0)),
+            "cellsDetected": len(cells),
+            "abi": abi_meta,
+        },
+    }
+
     # Cargar ABI ACHTF (temperatura) y ACHAF (altura) solo si hay células en Argentina o --force-abi
     temp_ds = height_ds = prev_height_ds = None
     sample_temp = sample_height = sample_prev_height = None
-    abi_meta: dict[str, Any] = {"achtfKey": None, "achafKey": None, "achafPrevKey": None, "errors": []}
 
-    if c0 or force_abi:
+    if not (cells or force_abi):
+        return result
+    if checkpoint is not None:
+        result["feed"]["partial"] = True
+        checkpoint(result)
+    try:
         try:
             achtf = list_recent_keys(session, "ABI-L2-ACHTF", now_utc, minutes=30)
             if achtf:
@@ -344,7 +443,7 @@ def build_weather_feed(
                 temp_ds, sample_temp = load_abi_sampler(fetch_nc_bytes(session, achtf[-1][1], 45), "TEMP")
         except Exception as exc:
             partial = True
-            abi_meta["errors"].append(f"ACHTF: {exc}")
+            abi_meta["errors"].append(f"ACHTF: {type(exc).__name__}")
         try:
             achaf = list_recent_keys(session, "ABI-L2-ACHAF", now_utc, minutes=40)
             if achaf:
@@ -357,60 +456,11 @@ def build_weather_feed(
                     )
         except Exception as exc:
             partial = True
-            abi_meta["errors"].append(f"ACHAF: {exc}")
+            abi_meta["errors"].append(f"ACHAF: {type(exc).__name__}")
+        if sample_temp is None or sample_height is None or sample_prev_height is None:
+            partial = True
 
-    cells: list[dict[str, Any]] = []
-    try:
-        for idx, cur in enumerate(c0):
-            # Emparejar célula con ventana t-10..-20 (máx. 28 km por 10 min => ~168 km/h tope bruto)
-            prev1 = min(
-                (p for p in c1 if dist_bearing_km(p["lat"], p["lon"], cur["lat"], cur["lon"])[0] <= 28.0),
-                key=lambda p: dist_bearing_km(p["lat"], p["lon"], cur["lat"], cur["lon"])[0],
-                default=None,
-            )
-            prev2 = None
-            if prev1 is not None:
-                prev2 = min(
-                    (p for p in c2 if dist_bearing_km(p["lat"], p["lon"], prev1["lat"], prev1["lon"])[0] <= 28.0),
-                    key=lambda p: dist_bearing_km(p["lat"], p["lon"], prev1["lat"], prev1["lon"])[0],
-                    default=None,
-                )
-
-            heading: float | None = None
-            speed: float | None = None
-            quality = "low"
-            trend = "steady"
-
-            if prev1 is not None:
-                ratio = cur["flashes"] / max(1, prev1["flashes"])
-                if cur["flashes"] >= prev1["flashes"] + 3 and ratio >= 1.25:
-                    trend = "rising"
-                elif prev1["flashes"] >= cur["flashes"] + 3 and ratio <= 0.75:
-                    trend = "falling"
-
-                dt1_hr = (cur["at"] - prev1["at"]) / 3_600_000.0
-                if dt1_hr >= 0.08:
-                    d1, b1 = dist_bearing_km(prev1["lat"], prev1["lon"], cur["lat"], cur["lon"])
-                    v1 = d1 / dt1_hr
-                    if 3.0 <= v1 <= 140.0:
-                        heading = round(b1, 1)
-                        speed = round(v1, 1)
-                        quality = "medium"
-                        if prev2 is not None:
-                            dt2_hr = (prev1["at"] - prev2["at"]) / 3_600_000.0
-                            if dt2_hr >= 0.08:
-                                d2, b2 = dist_bearing_km(prev2["lat"], prev2["lon"], prev1["lat"], prev1["lon"])
-                                v2 = d2 / dt2_hr
-                                # Solo alta calidad si la trayectoria de 30 min es consistente (sin saltos)
-                                if 3.0 <= v2 <= 140.0 and angle_diff_deg(b1, b2) <= 45.0 and abs(v1 - v2) <= 35.0 and cur["flashes"] >= 4:
-                                    dt_tot_hr = (cur["at"] - prev2["at"]) / 3_600_000.0
-                                    dtot, btot = dist_bearing_km(prev2["lat"], prev2["lon"], cur["lat"], cur["lon"])
-                                    vtot = dtot / dt_tot_hr
-                                    if 3.0 <= vtot <= 140.0:
-                                        heading = round(btot, 1)
-                                        speed = round(vtot, 1)
-                                        quality = "high"
-
+        for cell, cur in zip(cells, c0):
             cold = False
             height_km: float | None = None
             growth_km: float | None = None
@@ -428,56 +478,107 @@ def build_weather_feed(
                         if prev_hmax is not None and 0.0 <= prev_hmax <= 25_000.0:
                             growth_km = round((hmax - prev_hmax) / 1000.0, 2)
 
-            cells.append(
-                {
-                    "id": f"glm-{latest_ts // 60000}-{idx}",
-                    "lat": round(cur["lat"], 3),
-                    "lon": round(cur["lon"], 3),
-                    "at": cur["at"],
-                    "flashes": cur["flashes"],
-                    "trend": trend,
-                    "cold": cold,
-                    "heading": heading,
-                    "speed": speed,
-                    "radius": cur["radius"],
-                    "quality": quality,
-                    "heightKm": height_km,
-                    "growthKm": growth_km,
-                }
-            )
+            cell.update(cold=cold, heightKm=height_km, growthKm=growth_km)
     finally:
         for handle in (temp_ds, height_ds, prev_height_ds):
             if handle is not None:
                 handle.close()
 
+    result["feed"]["partial"] = partial
+    return result
+
+
+def unavailable(reason: str) -> dict[str, Any]:
     return {
-        "feed": {
-            "updatedAt": latest_ts if glm_keys else now_ms,
-            "pushActive": False,
-            "glmAvailable": len(glm_keys) > 0,
-            "partial": partial,
-            "cells": cells,
-        },
-        "diagnostics": {
-            "checkedAtUtc": now_utc.isoformat(),
-            "glmFilesRead": len(glm_keys),
-            "argentinaFlashes30m": int(len(all_lat)),
-            "argentinaFlashes10m": int(np.sum(m0)),
-            "cellsDetected": len(cells),
-            "abi": abi_meta,
-        },
+        "feed": {"updatedAt": 0, "glmAvailable": False, "partial": True, "cells": [], "pushActive": False},
+        "diagnostics": {"glmFilesRead": 0, "satelliteError": reason},
     }
+
+
+def _satellite_job(pipe, options):
+    try:
+        def save(partial):
+            pipe.send(("progress", partial))
+        pipe.send(("done", build_weather_feed(checkpoint=save, **options)))
+    except Exception as exc:
+        pipe.send(("error", type(exc).__name__))
+    finally:
+        pipe.close()
+
+
+def bounded_feed(timeout: float = 95, **options) -> dict[str, Any]:
+    # Limitar también las descargas en curso. Un timeout en un Future no
+    # interrumpe requests y podría consumir todo el tiempo de los avisos.
+    ctx = multiprocessing.get_context("spawn")
+    reader, writer = ctx.Pipe(duplex=False)
+    job = ctx.Process(target=_satellite_job, args=(writer, options))
+    job.start()
+    writer.close()
+    snapshot = None
+    deadline = time.monotonic() + timeout
+    reason = "timeout"
+    try:
+        while reader.poll(max(0, deadline - time.monotonic())):
+            state, payload = reader.recv()
+            if state == "done":
+                return payload
+            if state == "error":
+                reason = payload
+                break
+            snapshot = payload
+    except EOFError:
+        reason = "interrupted"
+    finally:
+        reader.close()
+        job.join(0.5)
+        if job.is_alive():
+            job.terminate()
+            job.join(2)
+        if job.is_alive():
+            job.kill()
+            job.join()
+    if snapshot is None:
+        return unavailable(reason)
+    snapshot["diagnostics"]["abi"]["errors"].append(reason)
+    return snapshot
+
+
+def publish(client, result, allowlist: set[str]) -> None:
+    feed = result["feed"]
+    diagnostics = result["diagnostics"]
+    feed.update(pushActive=False, pushCheckedAt=0, pushPartial=True, smnStatus="unavailable")
+    if allowlist:
+        try:
+            from fcm_notifier import dispatch_fcm_alerts
+
+            now = int(time.time() * 1000)
+            current = feed["glmAvailable"] and 0 <= now - feed["updatedAt"] <= 900_000
+            with requests.Session() as session:
+                session.headers["User-Agent"] = "RumboClima-GOES19-Worker/2.0.1 (+https://rumbo-clima-ar.web.app)"
+                stats = dispatch_fcm_alerts(
+                    db=client, session=session, cells=feed["cells"] if current else [],
+                    now_ms=now, allowlist_emails=allowlist, dry_run=False,
+                )
+            diagnostics["push"] = stats
+            feed.update(pushActive=True, pushCheckedAt=now, smnStatus=stats["smnStatus"],
+                        pushPartial=bool(stats["partial"] or feed["partial"] or not current))
+        except Exception as exc:
+            diagnostics["pushError"] = type(exc).__name__
+    client.document("weatherFeed/latest").set(feed)
+    diagnostics["published"] = True
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Procesador GOES-19 para Rumbo Clima 2.0")
-    parser.add_argument("--dry-run", action="store_true", default=True, help="Solo lectura (default, no escribe en Firestore)")
+    parser.add_argument("--dry-run", action="store_true", help="Solo lectura (default, no escribe en Firestore)")
     parser.add_argument("--publish", action="store_true", help="Escribe weatherFeed/latest en Firestore (requiere GOOGLE_APPLICATION_CREDENTIALS)")
     parser.add_argument("--enable-push", action="store_true", help="Habilita pushActive y despacha avisos FCM voluntarios según PUSH_ALLOWLIST_EMAILS")
     parser.add_argument("--test-push-email", default="", help="Envía una notificación FCM de prueba solo al correo indicado (si está en PUSH_ALLOWLIST_EMAILS) sin alterar weatherFeed/latest")
     parser.add_argument("--force-abi", action="store_true", help="Verifica también lectura de ABI-L2-ACHTF y ACHAF aunque no haya rayos en Argentina")
     parser.add_argument("--max-glm-files", type=int, default=90, help="Máximo de archivos GLM 20s a leer (default 90 = 30 min)")
     args = parser.parse_args()
+    if args.dry_run and (args.publish or args.test_push_email.strip() or args.enable_push):
+        parser.error("--dry-run es incompatible con publicación o envío")
 
     if args.test_push_email.strip():
         import firebase_admin
@@ -499,7 +600,7 @@ def main() -> int:
         return 0 if res.get("sent", 0) > 0 and not res.get("errors") else 1
 
     t0 = time.monotonic()
-    result = build_weather_feed(max_glm_files=args.max_glm_files, force_abi=args.force_abi)
+    result = bounded_feed(max_glm_files=args.max_glm_files, force_abi=args.force_abi)
     elapsed = round(time.monotonic() - t0, 2)
     result["diagnostics"]["elapsedSeconds"] = elapsed
 
@@ -508,34 +609,15 @@ def main() -> int:
         from firebase_admin import firestore
 
         if not firebase_admin._apps:
-            firebase_admin.initialize_app()
+            firebase_admin.initialize_app(options={"httpTimeout": 10})
         client = firestore.client()
-
-        if args.enable_push:
-            from fcm_notifier import dispatch_fcm_alerts
-
-            raw_allow = os.environ.get("PUSH_ALLOWLIST_EMAILS", "").strip()
-            allowlist = {e.strip().lower() for e in raw_allow.split(",") if e.strip()}
-            push_session = requests.Session()
-            push_session.headers["User-Agent"] = "RumboClima-GOES19-Worker/2.0 (+https://rumbo-clima-ar.web.app)"
-            push_stats = dispatch_fcm_alerts(
-                db=client,
-                session=push_session,
-                cells=result["feed"]["cells"],
-                now_ms=int(time.time() * 1000),
-                allowlist_emails=allowlist,
-                dry_run=False,
-            )
-            result["feed"]["pushActive"] = bool(allowlist)
-            result["diagnostics"]["push"] = push_stats
-
-        client.document("weatherFeed/latest").set(result["feed"])
-        result["diagnostics"]["published"] = True
+        raw_allow = os.environ.get("PUSH_ALLOWLIST_EMAILS", "") if args.enable_push else ""
+        publish(client, result, {e.strip().lower() for e in raw_allow.split(",") if e.strip()})
     else:
         result["diagnostics"]["published"] = False
 
-    print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+    print(json.dumps(result["diagnostics"] if args.publish else result, ensure_ascii=False, indent=2))
+    return int(bool(result["diagnostics"].get("pushError") or result["diagnostics"].get("satelliteError")))
 
 
 if __name__ == "__main__":

@@ -2,8 +2,8 @@ name: Rumbo Clima · GOES-19 y Avisos Push
 
 on:
   schedule:
-    # Ejecuta cada 5 minutos (en repositorio público de GitHub Actions es $0 ilimitado).
-    - cron: '*/5 * * * *'
+    # Objetivo de 5 min fuera del minuto cero. GitHub puede retrasar u omitir ciclos.
+    - cron: '2-59/5 * * * *'
   workflow_dispatch:
     inputs:
       test_push_email:
@@ -26,6 +26,8 @@ jobs:
     steps:
       - name: Descargar procesador
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Configurar Python
         uses: actions/setup-python@v5
@@ -50,9 +52,11 @@ jobs:
             echo "Falta configurar el secreto FIREBASE_SERVICE_ACCOUNT_JSON en GitHub."
             exit 1
           fi
+          umask 077
           SA_FILE="$RUNNER_TEMP/firebase-sa.json"
           trap 'rm -f "$SA_FILE"' EXIT
           printf '%s' "$FIREBASE_SA_JSON" > "$SA_FILE"
+          unset FIREBASE_SA_JSON
           chmod 600 "$SA_FILE"
           export GOOGLE_APPLICATION_CREDENTIALS="$SA_FILE"
           if [ -n "$TEST_PUSH_EMAIL" ]; then
