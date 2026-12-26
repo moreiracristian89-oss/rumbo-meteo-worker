@@ -364,3 +364,71 @@ def dispatch_fcm_alerts(
         "prunedTokens": pruned_tokens,
         "errors": errors,
     }
+
+
+def send_test_push_for_email(
+    db: Any,
+    target_email: str,
+    allowlist_emails: set[str],
+    now_ms: int,
+) -> dict[str, Any]:
+    """
+    Envía una notificación FCM solo-datos de prueba únicamente a los dispositivos
+    activos de `target_email` (si está autorizado en `allowlist_emails`),
+    sin escribir datos falsos en `weatherFeed/latest`.
+    """
+    from firebase_admin import messaging
+    from google.cloud.firestore_v1.base_query import FieldFilter
+
+    clean_email = target_email.strip().lower()
+    if not clean_email or ("*" not in allowlist_emails and clean_email not in allowlist_emails):
+        return {"matchedUsers": 0, "sent": 0, "errors": ["Correo no autorizado en PUSH_ALLOWLIST_EMAILS"]}
+
+    matched_users = 0
+    sent = 0
+    pruned = 0
+    errors: list[str] = []
+
+    for usnap in db.collection("users").where(filter=FieldFilter("email", "==", clean_email)).stream():
+        udata = usnap.to_dict() or {}
+        if udata.get("blocked") is True:
+            continue
+        matched_users += 1
+        uid = usnap.id
+        for dsnap in usnap.reference.collection("weatherDevices").stream():
+            dev = dsnap.to_dict() or {}
+            token = str(dev.get("token", ""))
+            if len(token) < 20:
+                continue
+            places = [str(p.get("name", "")).strip() for p in dev.get("places", []) if isinstance(p, dict) and p.get("name")]
+            places_txt = ", ".join(places[:3])
+            body = (
+                f"Notificación de prueba recibida con la app cerrada. Lugares activos: {places_txt}."
+                if places_txt
+                else "Notificación de prueba recibida con la app cerrada. Tus avisos de granizo están activos."
+            )
+            payload = build_data_payload(
+                uid=uid,
+                device_id=dsnap.id,
+                event={"title": "Prueba de aviso · Rumbo Clima", "body": body},
+                sound=bool(dev.get("sound", True)),
+                now_ms=now_ms,
+            )
+            msg = messaging.Message(
+                token=token,
+                data=payload,
+                android=messaging.AndroidConfig(
+                    priority="high",
+                    ttl=timedelta(minutes=15),
+                ),
+            )
+            try:
+                messaging.send(msg)
+                sent += 1
+            except messaging.UnregisteredError:
+                dsnap.reference.delete()
+                pruned += 1
+            except Exception as exc:
+                errors.append(f"{dsnap.id[:8]}: {exc}")
+
+    return {"matchedUsers": matched_users, "sent": sent, "prunedTokens": pruned, "errors": errors}

@@ -474,9 +474,29 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", default=True, help="Solo lectura (default, no escribe en Firestore)")
     parser.add_argument("--publish", action="store_true", help="Escribe weatherFeed/latest en Firestore (requiere GOOGLE_APPLICATION_CREDENTIALS)")
     parser.add_argument("--enable-push", action="store_true", help="Habilita pushActive y despacha avisos FCM voluntarios según PUSH_ALLOWLIST_EMAILS")
+    parser.add_argument("--test-push-email", default="", help="Envía una notificación FCM de prueba solo al correo indicado (si está en PUSH_ALLOWLIST_EMAILS) sin alterar weatherFeed/latest")
     parser.add_argument("--force-abi", action="store_true", help="Verifica también lectura de ABI-L2-ACHTF y ACHAF aunque no haya rayos en Argentina")
     parser.add_argument("--max-glm-files", type=int, default=90, help="Máximo de archivos GLM 20s a leer (default 90 = 30 min)")
     args = parser.parse_args()
+
+    if args.test_push_email.strip():
+        import firebase_admin
+        from firebase_admin import firestore
+        from fcm_notifier import send_test_push_for_email
+
+        if not firebase_admin._apps:
+            firebase_admin.initialize_app()
+        client = firestore.client()
+        raw_allow = os.environ.get("PUSH_ALLOWLIST_EMAILS", "").strip()
+        allowlist = {e.strip().lower() for e in raw_allow.split(",") if e.strip()}
+        res = send_test_push_for_email(
+            db=client,
+            target_email=args.test_push_email.strip(),
+            allowlist_emails=allowlist,
+            now_ms=int(time.time() * 1000),
+        )
+        print(json.dumps({"testPush": res}, ensure_ascii=False, indent=2))
+        return 0 if res.get("sent", 0) > 0 and not res.get("errors") else 1
 
     t0 = time.monotonic()
     result = build_weather_feed(max_glm_files=args.max_glm_files, force_abi=args.force_abi)
